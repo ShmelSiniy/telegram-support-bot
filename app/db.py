@@ -151,6 +151,20 @@ class Store:
         await self.conn.execute(f"UPDATE tickets SET {cols} WHERE id=?", (*fields.values(), ticket_id))
         await self.conn.commit()
 
+    async def close_ticket(self, ticket: Ticket, auto: bool) -> bool:
+        timestamp = now()
+        sql = "UPDATE tickets SET status=?, closed_at=?, auto_closed=?, updated_at=? WHERE id=?"
+        params = (CLOSED, timestamp, int(auto), timestamp, ticket.id)
+        if auto:
+            sql += " AND status=? AND last_agent_at=?"
+            params += (PENDING, ticket.last_agent_at)
+        else:
+            sql += " AND status!=?"
+            params += (CLOSED,)
+        cursor = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cursor.rowcount == 1
+
     async def list_active(self, limit: int = 50) -> list[Ticket]:
         cur = await self.conn.execute(
             "SELECT * FROM tickets WHERE status!=? ORDER BY status='open' DESC, last_client_at ASC LIMIT ?",

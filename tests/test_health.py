@@ -39,3 +39,21 @@ def test_endpoint_status_follows_health():
         return first
 
     assert run(go()).startswith(b"HTTP/1.1 200")
+
+
+def test_conflict_on_polling_counts_as_alive():
+    from aiogram.exceptions import TelegramConflictError
+    from aiogram.methods import GetUpdates
+
+    async def conflict(bot, method):
+        raise TelegramConflictError(method=method, message="Conflict: terminated by other getUpdates request")
+
+    async def go():
+        h = Health()
+        try:
+            await h.observe_polling(conflict, None, GetUpdates())
+        except TelegramConflictError:
+            return h.healthy
+        return None
+
+    assert run(go()) is True

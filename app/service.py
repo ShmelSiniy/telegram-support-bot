@@ -1,13 +1,16 @@
 """Вся логика тикетов: темы форума, пересылка в обе стороны, статусы. Ошибки доставки не глотаются."""
 
+import asyncio
 import logging
+import weakref
 from html import escape
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
 from . import card, texts
+from .formatting import html_pages
 from .config import Settings
 from .db import CLOSED, OPEN, PENDING, Store, Ticket, now
 from .solo import Solo
@@ -47,22 +50,22 @@ class Service:
         self.solo = solo
         self.cfg = cfg
         self.chat = cfg.forum_chat_id
+        self._user_locks = weakref.WeakValueDictionary()
+
+    def _user_lock(self, user_id: int) -> asyncio.Lock:
+        lock = self._user_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_locks[user_id] = lock
+        return lock
 
     # --- темы и карточка ---
 
     async def _create_topic(self, t: Ticket, with_history: bool = False) -> Ticket:
         topic = await self.bot.create_forum_topic(self.chat, card.topic_title(t))
-        profile = await self.solo.profile(t.user_id)
-        msg = await self.bot.send_message(
-            self.chat, card.render(t, profile), message_thread_id=topic.message_thread_id,
-            reply_markup=card.keyboard(t), disable_web_page_preview=True,
-        )
-        try:
-            await self.bot.pin_chat_message(self.chat, msg.message_id, disable_notification=True)
-        except TelegramBadRequest as e:
-            log.warning("pin card #%s: %s", t.num, e)
-        await self.store.update(t.id, topic_id=topic.message_thread_id, card_msg_id=msg.message_id)
+        await self.store.update(t.id, topic_id=topic.message_thread_id, card_msg_id=None)
         t = await self.store.get(t.id)
+        t = await self._ensure_card(t)
         if with_history:
             hist = await self.store.recent_messages(t.id)
             if hist:
@@ -70,7 +73,14 @@ class Service:
                 for r in hist:
                     who = "👤" if r["direction"] == "in" else "🧑‍💻"
                     lines.append(f"{who} {escape((r['text'] or '')[:300])}")
-                await self.bot.send_message(self.chat, "\n".join(lines)[:4000], message_thread_id=t.topic_id)
+                for page in html_pages(lines):
+                    await self.bot.send_message(self.chat, page, message_thread_id=t.topic_id)
+        return t
+
+    async def _ensure_card(self, t: Ticket) -> Ticket:
+        if t.card_msg_id is None:
+            await self.resend_card(t)
+            return await self.store.get(t.id)
         return t
 
     async def refresh(self, t: Ticket) -> None:
@@ -129,12 +139,12 @@ class Service:
             self.chat, card.render(t, profile), message_thread_id=t.topic_id,
             reply_markup=card.keyboard(t), disable_web_page_preview=True,
         )
+        old = t.card_msg_id
+        await self.store.update(t.id, card_msg_id=msg.message_id)
         try:
             await self.bot.pin_chat_message(self.chat, msg.message_id, disable_notification=True)
         except TelegramBadRequest as e:
             log.warning("pin card #%s: %s", t.num, e)
-        old = t.card_msg_id
-        await self.store.update(t.id, card_msg_id=msg.message_id)
         if old:
             try:
                 await self.bot.delete_message(self.chat, old)
@@ -151,7 +161,7 @@ class Service:
         if t:
             if not await self._topic_alive(t):
                 t = await self._create_topic(t, with_history=True)
-            return t, False
+            return await self._ensure_card(t), False
         last = await self.store.last_closed_for_user(u.id)
         if last and last.auto_closed and last.closed_at and now() - last.closed_at < self.cfg.reopen_hours * 3600:
             await self.store.update(last.id, status=OPEN, closed_at=None, auto_closed=0, user_name=name, username=u.username)
@@ -166,22 +176,37 @@ class Service:
         t = await self.store.create(u.id, name, u.username)
         return await self._create_topic(t), True
 
-    async def from_client(self, m: Message) -> Ticket:
+    async def from_client(self, m: Message) -> Ticket | None:
+        async with self._user_lock(m.from_user.id):
+            try:
+                return await self._deliver_from_client(m)
+            except TelegramAPIError:
+                log.exception("Ошибка при обработке входящего сообщения")
+                await m.answer(texts.DELIVERY_FAILED)
+                return None
+
+    async def _deliver_from_client(self, m: Message) -> Ticket | None:
         t, created = await self.ticket_for_client(m)
         sent = await self._copy_to_topic(m, t)
         if sent is None:  # тема пропала — пересоздаём и повторяем
             t = await self._create_topic(t, with_history=True)
             sent = await self._copy_to_topic(m, t)
+        if sent is None:
+            await m.answer(texts.DELIVERY_FAILED)
+            return None
         await self.store.add_message(t.id, "in", m.from_user.id, m.message_id,
-                                     sent.message_id if sent else None, message_text(m))
-        if t.status != OPEN:
-            await self.store.update(t.id, status=OPEN, last_client_at=now())
-            t = await self.store.get(t.id)
-            await self.refresh(t)
-        else:
-            await self.store.update(t.id, last_client_at=now())
-        if created:
-            await m.answer(texts.CONFIRM.format(num=t.num))
+                                     sent.message_id, message_text(m))
+        try:
+            if t.status != OPEN:
+                await self.store.update(t.id, status=OPEN, last_client_at=now())
+                t = await self.store.get(t.id)
+                await self.refresh(t)
+            else:
+                await self.store.update(t.id, last_client_at=now())
+            if created:
+                await m.answer(texts.CONFIRM.format(num=t.num))
+        except TelegramAPIError:
+            log.exception("Сообщение доставлено, но не удалось обновить тикет #%s или подтвердить доставку", t.num)
         return t
 
     async def _copy_to_topic(self, m: Message, t: Ticket):
@@ -203,6 +228,10 @@ class Service:
     # --- оператор → клиент ---
 
     async def to_client(self, m: Message, t: Ticket) -> None:
+        async with self._user_lock(t.user_id):
+            await self._deliver_to_client(m, await self.store.get(t.id))
+
+    async def _deliver_to_client(self, m: Message, t: Ticket) -> None:
         reply = None
         if m.reply_to_message:
             target = await self.store.user_msg_for_topic_msg(t.id, m.reply_to_message.message_id)
@@ -235,11 +264,14 @@ class Service:
             except TelegramBadRequest as e:
                 log.warning("note #%s: %s", t.num, e)
 
-    async def close(self, t: Ticket, by_name: str | None, auto: bool = False) -> None:
-        if t.status == CLOSED:
-            return
-        await self.store.update(t.id, status=CLOSED, closed_at=now(), auto_closed=int(auto))
-        t = await self.store.get(t.id)
+    async def close(self, t: Ticket, by_name: str | None, auto: bool = False) -> bool:
+        async with self._user_lock(t.user_id):
+            if not await self.store.close_ticket(t, auto):
+                return False
+            await self._finish_close(await self.store.get(t.id), by_name, auto)
+            return True
+
+    async def _finish_close(self, t: Ticket, by_name: str | None, auto: bool) -> None:
         text = (texts.AUTO_CLOSED_CLIENT.format(num=t.num, hours=self.cfg.auto_close_hours)
                 if auto else texts.CLOSED_CLIENT.format(num=t.num))
         try:
@@ -257,9 +289,13 @@ class Service:
         await self._topic_state(t, closed=True)
 
     async def reopen(self, t: Ticket, by_name: str) -> None:
-        if t.status != CLOSED:
+        async with self._user_lock(t.user_id):
+            await self._reopen(await self.store.get(t.id), by_name)
+
+    async def _reopen(self, t: Ticket, by_name: str) -> None:
+        if t.status != CLOSED or await self.store.active_for_user(t.user_id):
             return
-        await self.store.update(t.id, status=OPEN, closed_at=None)
+        await self.store.update(t.id, status=OPEN, closed_at=None, auto_closed=0)
         t = await self.store.get(t.id)
         await self._topic_state(t, closed=False)
         await self.refresh(t)
@@ -273,6 +309,7 @@ class Service:
         if self.cfg.auto_close_hours <= 0:
             return 0
         stale = await self.store.stale_pending(now() - self.cfg.auto_close_hours * 3600)
+        count = 0
         for t in stale:
-            await self.close(t, None, auto=True)
-        return len(stale)
+            count += await self.close(t, None, auto=True)
+        return count

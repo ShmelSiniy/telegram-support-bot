@@ -5,6 +5,7 @@ from html import escape
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from .formatting import clip, html_pages
 from .db import CLOSED, OPEN, PENDING, Ticket
 from .solo import SoloProfile
 
@@ -48,11 +49,11 @@ def render(t: Ticket, p: SoloProfile | None) -> str:
                 f"с {_d(p.registered)}"]
         lines.append("💳 " + " · ".join(m for m in meta if m))
         if p.email:
-            lines.append(f"✉️ {escape(p.email)}")
+            lines.append(f"✉️ {escape(clip(p.email, 256))}")
         if p.source:
-            lines.append(f"🔗 источник: {escape(p.source)}")
+            lines.append(f"🔗 источник: {escape(clip(p.source, 120))}")
         if p.banned_until:
-            reason = f" — {escape(p.ban_reason)}" if p.ban_reason else ""
+            reason = f" — {escape(clip(p.ban_reason, 180))}" if p.ban_reason else ""
             lines.append(f"⛔️ Бан в SOLObot до {_d(p.banned_until)}{reason}")
         if p.blocked_bot:
             lines.append("🚫 Клиент заблокировал основной бот")
@@ -67,9 +68,9 @@ def render(t: Ticket, p: SoloProfile | None) -> str:
                     used = f"{k.used_gb:.0f}/" if k.used_gb is not None else ""
                     traffic = f" · {used}{k.traffic_gb} ГБ"
                 dev = f" · {k.devices} устр." if k.devices else ""
-                tariff = f" · {escape(k.tariff)}" if k.tariff else ""
-                lines.append(f"{state} <code>{escape(k.name)}</code> до {_d(k.expires)}{tariff}{traffic}{dev}")
-                if k.link:
+                tariff = f" · {escape(clip(k.tariff, 80))}" if k.tariff else ""
+                lines.append(f"{state} <code>{escape(clip(str(k.name), 100))}</code> до {_d(k.expires)}{tariff}{traffic}{dev}")
+                if k.link and len(k.link) <= 1000:
                     lines.append(f"   <code>{escape(k.link)}</code>")
         else:
             lines.append("\nПодписок нет")
@@ -78,9 +79,9 @@ def render(t: Ticket, p: SoloProfile | None) -> str:
             lines.append("\n<b>Последние оплаты</b>")
             for pay in p.payments:
                 ok = "✅" if pay.status == "success" else "✖️"
-                lines.append(f"{ok} {pay.amount:.0f} ₽ · {escape(pay.system or '')} · {_d(pay.at)}")
+                lines.append(f"{ok} {pay.amount:.0f} ₽ · {escape(clip(pay.system or '', 80))} · {_d(pay.at)}")
 
-    return "\n".join(lines)[:4000]
+    return next(html_pages(lines))
 
 
 def keyboard(t: Ticket) -> InlineKeyboardMarkup:

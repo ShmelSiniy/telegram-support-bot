@@ -9,6 +9,7 @@ from aiogram.types import CallbackQuery, Message
 
 from .. import texts
 from ..card import STATUS_ICON
+from ..formatting import html_pages
 from ..db import Store, Ticket
 from ..service import Service
 
@@ -70,7 +71,8 @@ async def open_list(m: Message, store: Store) -> None:
         who = escape(t.user_name or str(t.user_id))
         lead = f" · {escape(t.assignee_name)}" if t.assignee_name else ""
         lines.append(f'{STATUS_ICON[t.status]} <a href="https://t.me/c/{chat}/{t.topic_id}">#{t.num}</a> {who} · {age} ч{lead}')
-    await m.reply("\n".join(lines)[:4000], disable_web_page_preview=True)
+    for page in html_pages(lines):
+        await m.reply(page, disable_web_page_preview=True)
 
 
 @router.message(Command("stats"))
